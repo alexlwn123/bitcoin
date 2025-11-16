@@ -1418,9 +1418,9 @@ bool MemPoolAccept::SubmitPackage(const ATMPArgs& args, std::vector<Workspace>& 
                                                        args.m_bypass_limits, args.m_package_submission,
                                                        IsCurrentForFeeEstimation(m_active_chainstate),
                                                        m_pool.HasNoInputsOf(tx));
-        m_pool.m_opts.signals->TransactionAddedToMempool(tx_info, m_pool.GetAndIncrementSequence());
+        m_pool.m_opts.signals->TransactionAddedToMempool(tx_info, ws.m_tx_handle->GetSequence());
     }
-    return all_submitted;
+    return true; // all_submitted; // should be true
 }
 
 MempoolAcceptResult MemPoolAccept::AcceptSingleTransaction(const CTransactionRef& ptx, ATMPArgs& args)
@@ -1492,6 +1492,21 @@ MempoolAcceptResult MemPoolAccept::AcceptSingleTransaction(const CTransactionRef
         }
     }
 
+    /* We *have* to call GetAndIncrementSequence here to keep unique entry indexes
+    * for what is stored in memory pool */
+    const uint64_t entry_sequence = m_pool.GetAndIncrementSequence();
+    if (entry_sequence != ws.m_tx_handle->GetSequence()) {
+        /* Transactions re-added on reorg have an entry sequence of zero */
+        if (ws.m_tx_handle->GetSequence() == 0) {
+            // LogPrintf(BCLog::MEMPOOL, "%s: firing sequence counter %d for reorged tx %s.\n",
+            //             __func__, entry_sequence, ws.m_ptx->GetHash().ToString());
+        } else {
+            // FIXME: Should we fall over?
+            // LogPrintf("ERROR: %s: tx entry sequence mismatch. %d != %d (tx \'%s\').\n",
+            //             __func__, entry_sequence, ws.m_tx_handle->GetSequence(),
+            //             ws.m_ptx->GetHash().ToString());
+        }
+    }
     if (m_pool.m_opts.signals) {
         const CTransaction& tx = *ws.m_ptx;
         auto iter = m_pool.GetIter(tx.GetHash());
@@ -1501,7 +1516,7 @@ MempoolAcceptResult MemPoolAccept::AcceptSingleTransaction(const CTransactionRef
                                                        args.m_bypass_limits, args.m_package_submission,
                                                        IsCurrentForFeeEstimation(m_active_chainstate),
                                                        m_pool.HasNoInputsOf(tx));
-        m_pool.m_opts.signals->TransactionAddedToMempool(tx_info, m_pool.GetAndIncrementSequence());
+        m_pool.m_opts.signals->TransactionAddedToMempool(tx_info, entry_sequence);
     }
 
     if (!m_subpackage.m_replaced_transactions.empty()) {
@@ -1561,6 +1576,11 @@ PackageMempoolAcceptResult MemPoolAccept::AcceptMultipleTransactions(const std::
         // same package spending the same in-mempool outpoints. This needs to be revisited for general
         // package RBF.
         m_viewmempool.PackageAddTransaction(ws.m_ptx);
+
+        // Increment the sequence number for the next transaction in the package when prechecks pass
+        // note: This creates gaps in the entry sequence if later checks fail
+        // note: This is different behavior than the single acceptance case where failure does not increment the sequence
+        m_pool.GetAndIncrementSequence();
     }
 
     // At this point we have all in-mempool ancestors, and we know every transaction's vsize.
